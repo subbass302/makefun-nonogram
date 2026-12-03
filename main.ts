@@ -1,18 +1,9 @@
-// Nonogram solver for make.fun contest nonogram-solver-01-run-20261202.
-// Method: exact line DP propagation; simulated annealing over line
-// placements (block coordinate descent with noise) for a guide grid;
-// conflict-directed backjumping search over guide-ordered cell
-// decisions with ICM confidences and probing.  All budgets are
-// deterministic work counts (never wall clock), so two executions
-// produce byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 const U = 0, F = 1, E = 2, INF = 1e9;
 const CTR = { n: 0, hits: 0, cs: 0 };
 const REG = [];
 const CAP = 120000;
 
-// Exact line solver: forward/backward DP over (block, position) in
-// boolean and counting forms; min-plus DPs for placement costs.
 function makeLine(clue, L) {
   const k = clue.length, W1 = L + 1, W2 = L + 2;
   const fwd = new Uint8Array((k + 1) * W1), bwd = new Uint8Array((k + 1) * W2);
@@ -334,7 +325,6 @@ function makeSolver(W, H, RC, CC) {
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
   }
-  // Count-likelihood log-odds per cell under the root-fixed grid.
   function logOdds(fixed) {
     const lo = new Float64Array(W * H);
     for (let y = 0; y < H; y++) {
@@ -355,7 +345,6 @@ function makeSolver(W, H, RC, CC) {
     for (let x = 0; x < W; x++) { const a = new Uint8Array(H); for (let y = 0; y < H; y++) a[y] = fixed[y * W + x] !== U ? 1 : 0; cF.push(a); }
     return [rF, cF];
   }
-  // Shared ICM machinery: guide grid + cached min-cost tables.
   function makeICM(fixed, guideIn, rand) {
     const [rF, cF] = fixedMasks(fixed);
     const guide = guideIn ? guideIn.slice() : new Int8Array(W * H);
@@ -432,7 +421,6 @@ function makeSolver(W, H, RC, CC) {
     return { guide, total, sweep, conf, setGuide(g) { guide.set(g); rD.fill(1); cD.fill(1); } };
   }
 
-  // Simulated annealing over line placements.
   function anneal(fixed, budget, salt) {
     const lo = logOdds(fixed);
     const rand = rng((seed0() ^ Math.imul(salt + 1, 2654435761) ^ 0x9e3779b9) >>> 0);
@@ -446,7 +434,7 @@ function makeSolver(W, H, RC, CC) {
       const frac = (CTR.n - work0) / span;
       let T = 4 * Math.pow(0.02, frac);
       if (reheatLeft > 0) { T = Math.max(T, 2.4 * Math.pow(0.95, 60 - reheatLeft)); reheatLeft--; }
-      if (sinceBest > 60) {
+      if (sinceBest > 25) {
         reheats++;
         icm.setGuide(bestG);
         total = icm.total();
@@ -460,7 +448,6 @@ function makeSolver(W, H, RC, CC) {
     return { grid: bestG, solved: best === 0, cost: best };
   }
 
-  // CBJ search with ICM ordering and probing.
   function cbj(startGrid, budget, initGuide, salt) {
     const reasonOf = new Array(W * H).fill(null);
     const rootGrid = new Int8Array(W * H);
@@ -564,7 +551,7 @@ function makeSolver(W, H, RC, CC) {
     }
     while (CTR.n <= budget) {
       if (countU(grid) === 0) return { grid, solved: true };
-      if (orderPos >= order.length || sinceICM >= 40) {
+      if (orderPos >= order.length || sinceICM >= 16) {
         nodes++;
         const rand = rng((seed0() ^ Math.imul(nodes + 7 + salt * 131, 2654435761)) >>> 0);
         const icm = makeICM(grid, guide, rand);
@@ -596,14 +583,14 @@ function makeSolver(W, H, RC, CC) {
         if (unk < bestU) { bestU = unk; best = grid.slice(); }
         if (order.length === 0) continue;
         let ph = 'o';
-        if (unk < 1200) {
+        if (unk < 2200) {
           for (let pass = 0; pass < 3 && ph === 'o'; pass++) {
             const before = countU(grid);
             ph = probeRound(order);
             if (ph !== 'o') break;
             if (countU(grid) === before) break;
           }
-        } else ph = probeRound(order.slice(0, 12));
+        } else ph = probeRound(order.slice(0, 60));
         if (ph === 'v') return { grid, solved: true };
         if (ph === 'x') break;
         if (ph === 'r') continue;
@@ -642,12 +629,12 @@ function makeSolver(W, H, RC, CC) {
     if (r0.s === 'v') return { grid: root, solved: true };
     if (r0.s === 'x') return { grid: root, solved: false };
     let fallback = root;
-    for (let round = 0; round < 2 && CTR.n <= budget; round++) {
-      const saB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 0 ? 0.35 : 0.4)));
+    for (let round = 0; round < 3 && CTR.n <= budget; round++) {
+      const saB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 0 ? 0.3 : 0.25)));
       const sa = anneal(root, saB, round);
       if (sa.solved && verify(sa.grid)) return { grid: sa.grid, solved: true };
       fallback = sa.grid;
-      const cbjB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 0 ? 0.55 : 1)));
+      const cbjB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 2 ? 1 : 0.55)));
       const dec = cbj(root, cbjB, sa.grid, round);
       if (dec.solved && verify(dec.grid)) return { grid: dec.grid, solved: true };
       if (countU(dec.grid) < countU(fallback)) fallback = dec.grid;
@@ -683,35 +670,47 @@ function main() {
   const jobs = [];
   for (const id of ids) {
     let puzzle = null;
-    try { puzzle = readPuzzle(readFileSync(I + '/' + id + '/puzzle.txt', 'utf8')); } catch (e) { /* handled below */ }
-    jobs.push({ id, puzzle, area: puzzle ? puzzle.W * puzzle.H : 0 });
+    try { puzzle = readPuzzle(readFileSync(I + '/' + id + '/puzzle.txt', 'utf8')); } catch (e) {}
+    jobs.push({ id, puzzle, area: puzzle ? puzzle.W * puzzle.H : 0, solved: false, grid: null });
   }
   jobs.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
-  let budgetLeft = 2600000;
-  let remArea = 0;
-  for (const j of jobs) remArea += Math.max(j.area, 1);
-  for (const job of jobs) {
-    const { id, puzzle } = job;
-    let out;
-    if (!puzzle || !(puzzle.W > 0) || !(puzzle.H > 0)) {
-      out = '.\n';
-    } else {
-      const share = remArea > 0 ? Math.floor(budgetLeft * Math.max(job.area, 1) / remArea) : budgetLeft;
-      const cap = Math.max(150000, share);
-      remArea -= Math.max(job.area, 1);
-      let result = null;
-      try {
-        const solver = makeSolver(puzzle.W, puzzle.H, puzzle.rows, puzzle.cols);
-        result = solver.search(cap);
-        budgetLeft -= solver.work();
-      } catch (e) { result = null; }
-      const grid = result ? result.grid : new Int8Array(puzzle.W * puzzle.H);
-      out = gridText(puzzle.W, puzzle.H, grid);
-    }
+  let budgetLeft = 4700000;
+  const unkOf = g => g.reduce((a, v) => a + (v === 0 ? 1 : 0), 0);
+  function attempt(job, cap) {
+    let result = null;
     try {
-      mkdirSync(O + '/' + id, { recursive: true });
-      writeFileSync(O + '/' + id + '/solution.txt', out);
-    } catch (e) { /* nothing more we can do for this instance */ }
+      const solver = makeSolver(job.puzzle.W, job.puzzle.H, job.puzzle.rows, job.puzzle.cols);
+      result = solver.search(cap);
+      budgetLeft -= solver.work();
+    } catch (e) { result = null; }
+    if (result) {
+      if (result.solved) { job.solved = true; job.grid = result.grid; }
+      else if (!job.grid || unkOf(result.grid) < unkOf(job.grid)) job.grid = result.grid;
+    }
+  }
+  const valid = jobs.filter(j => j.puzzle && j.puzzle.W > 0 && j.puzzle.H > 0);
+  for (const job of valid) {
+    if (budgetLeft <= 0) break;
+    attempt(job, Math.min(120000, budgetLeft));
+  }
+  const midCaps = [1300000, 1050000, 1500000], bigCaps = [800000, 650000, 950000];
+  for (let round = 0; round < 3; round++) {
+    const open = valid.filter(j => !j.solved);
+    if (!open.length || budgetLeft < 300000) break;
+    for (const job of open) {
+      if (budgetLeft < 300000) break;
+      const caps = job.area < 2500 ? midCaps : bigCaps;
+      attempt(job, Math.min(caps[Math.min(round, 2)], budgetLeft));
+    }
+  }
+  for (const job of jobs) {
+    let out;
+    if (!job.puzzle || !(job.puzzle.W > 0) || !(job.puzzle.H > 0)) out = '.\n';
+    else out = gridText(job.puzzle.W, job.puzzle.H, job.grid || new Int8Array(job.puzzle.W * job.puzzle.H));
+    try {
+      mkdirSync(O + '/' + job.id, { recursive: true });
+      writeFileSync(O + '/' + job.id + '/solution.txt', out);
+    } catch (e) {}
   }
 }
 main();
