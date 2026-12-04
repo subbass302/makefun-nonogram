@@ -1,716 +1,798 @@
+// Nonogram: line DP + BP marginals + probing + decimation DFS/CBJ.
+// Deterministic work budgets; PRNG seeded by puzzle content.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-const U = 0, F = 1, E = 2, INF = 1e9;
-const CTR = { n: 0, hits: 0, cs: 0 };
-const REG = [];
-const CAP = 120000;
-
-function makeLine(clue, L) {
-  const k = clue.length, W1 = L + 1, W2 = L + 2;
-  const fwd = new Uint8Array((k + 1) * W1), bwd = new Uint8Array((k + 1) * W2);
-  const cf = new Float64Array((k + 1) * W1), cb = new Float64Array((k + 1) * W2);
-  const eb = new Int32Array(L + 1), fb = new Int32Array(L + 1), fm = new Int32Array(L + 1);
-  const canE = new Uint8Array(L);
-  const mf = new Float64Array((k + 1) * W1), mb = new Float64Array((k + 1) * W2);
-  const ch = new Int8Array((k + 1) * W1);
-  const cFs = new Float64Array(L), cEs = new Float64Array(L);
-  const mcF = new Float64Array(L), mcE = new Float64Array(L);
-  const pCF = new Float64Array(L + 1), pCE = new Float64Array(L + 1);
-  const placeS = new Int8Array(L);
-  const cache = new Map();
-  REG.push(cache);
-
-  function analyze(line) {
-    const key = String.fromCharCode(...line);
-    const hit = cache.get(key);
-    if (hit !== undefined) { CTR.hits++; CTR.n += 1; return hit; }
-    CTR.n += 8;
-    const res = compute(line);
-    if (CTR.cs >= CAP) { for (const m of REG) m.clear(); CTR.cs = 0; }
-    CTR.cs++;
-    cache.set(key, res);
-    return res;
+const U = 0, F = 1, E = 2;
+function ML(clue, L) {
+ const k = clue.length, W1 = L + 1, W2 = L + 2;
+ const fw = new Uint8Array((k + 1) * W1), bw = new Uint8Array((k + 1) * W2);
+ const cf = new Float64Array((k + 1) * W1), cb = new Float64Array((k + 1) * W2);
+ const eb = new Int32Array(L + 1), fb = new Int32Array(L + 1);
+ const fm = new Int32Array(L + 1), cE = new Uint8Array(L);
+ const wf = new Float64Array(L), we = new Float64Array(L);
+ const pre = new Int32Array(k + 1);
+ for (let j = 0; j < k; j++) pre[j + 1] = pre[j] + clue[j] + 1;
+ const sl = L - (k === 0 ? 0 : pre[k] - 1);
+ const eL = new Int32Array(k), eH = new Int32Array(k);
+ for (let j = 0; j < k; j++) { eL[j] = pre[j]; eH[j] = pre[j] + sl; }
+ const fL = new Int32Array(k + 1), fH = new Int32Array(k + 1);
+ for (let j = 0; j <= k; j++) {
+  fL[j] = j === 0 ? 0 : pre[j] - 1;
+  fH[j] = L - Math.max(0, (k - j) > 0 ? (pre[k] - pre[j] - 1) : 0);
+  if (fH[j] > L) fH[j] = L;
+ }
+ function an(line, out) {
+  for (let i = 0; i < L; i++) { eb[i + 1] = eb[i] + (line[i] === E ? 1 : 0); fb[i + 1] = fb[i] + (line[i] === F ? 1 : 0); }
+  for (let i = 0; i <= L; i++) fw[i] = fb[i] === 0 ? 1 : 0;
+  for (let j = 1; j <= k; j++) {
+   const len = clue[j - 1], b = j * W1, pv = (j - 1) * W1;
+   fw[b] = 0;
+   const i0 = Math.max(1, fL[j]), i1 = fH[j];
+   for (let i = 1; i < i0; i++) fw[b + i] = 0;
+   for (let i = i0; i <= i1; i++) {
+    let ok = line[i - 1] !== F && fw[b + i - 1] === 1;
+    if (!ok) {
+     const s = i - len;
+     if (s >= 0 && eb[i] === eb[s]) {
+      if (j === 1) ok = fw[s] === 1;
+      else if (s >= 1 && line[s - 1] !== F) ok = fw[pv + s - 1] === 1;
+     }
+    }
+    fw[b + i] = ok ? 1 : 0;
+   }
+   for (let i = i1 + 1; i <= L; i++) fw[b + i] = 0;
   }
-  function compute(line) {
-    for (let i = 0; i < L; i++) {
-      eb[i + 1] = eb[i] + (line[i] === E ? 1 : 0);
-      fb[i + 1] = fb[i] + (line[i] === F ? 1 : 0);
+  if (fw[k * W1 + L] !== 1) return false;
+  for (let i = 0; i <= L; i++) bw[k * W2 + i] = fb[i] === fb[L] ? 1 : 0;
+  for (let j = k - 1; j >= 0; j--) {
+   const len = clue[j], b = j * W2, nx = (j + 1) * W2;
+   bw[b + L] = 0;
+   for (let i = L - 1; i >= 0; i--) {
+    let ok = line[i] !== F && bw[b + i + 1] === 1;
+    if (!ok) {
+     const e = i + len;
+     if (e <= L && eb[e] === eb[i]) {
+      if (j === k - 1) ok = bw[k * W2 + e] === 1;
+      else if (e < L && line[e] !== F) ok = bw[nx + e + 1] === 1;
+     }
     }
-    for (let i = 0; i <= L; i++) { fwd[i] = fb[i] === 0 ? 1 : 0; cf[i] = fwd[i]; }
-    for (let j = 1; j <= k; j++) {
-      const len = clue[j - 1], b = j * W1, pv = (j - 1) * W1;
-      fwd[b] = 0; cf[b] = 0;
-      for (let i = 1; i <= L; i++) {
-        const skip = line[i - 1] !== F;
-        let ok = skip && fwd[b + i - 1] === 1, ways = skip ? cf[b + i - 1] : 0;
-        const s = i - len;
-        if (s >= 0 && eb[i] === eb[s]) {
-          if (j === 1) { if (fwd[s] === 1) ok = true; ways += cf[s]; }
-          else if (s >= 1 && line[s - 1] !== F) { if (fwd[pv + s - 1] === 1) ok = true; ways += cf[pv + s - 1]; }
-        }
-        fwd[b + i] = ok ? 1 : 0; cf[b + i] = ways;
-      }
-    }
-    if (fwd[k * W1 + L] !== 1) return null;
-    for (let i = 0; i <= L; i++) { bwd[k * W2 + i] = fb[i] === fb[L] ? 1 : 0; cb[k * W2 + i] = bwd[k * W2 + i]; }
-    for (let j = k - 1; j >= 0; j--) {
-      const len = clue[j], b = j * W2, nx = (j + 1) * W2;
-      bwd[b + L] = 0; cb[b + L] = 0;
-      for (let i = L - 1; i >= 0; i--) {
-        const skip = line[i] !== F;
-        let ok = skip && bwd[b + i + 1] === 1, ways = skip ? cb[b + i + 1] : 0;
-        const e = i + len;
-        if (e <= L && eb[e] === eb[i]) {
-          if (j === k - 1) { if (bwd[k * W2 + e] === 1) ok = true; ways += cb[k * W2 + e]; }
-          else if (e < L && line[e] !== F) { if (bwd[nx + e + 1] === 1) ok = true; ways += cb[nx + e + 1]; }
-        }
-        bwd[b + i] = ok ? 1 : 0; cb[b + i] = ways;
-      }
-    }
-    canE.fill(0);
-    const eCnt = new Float64Array(L);
-    for (let c = 0; c < L; c++) {
-      if (line[c] === F) continue;
-      let sum = 0;
-      for (let j = 0; j <= k; j++) {
-        if (fwd[j * W1 + c] === 1 && bwd[j * W2 + c + 1] === 1) canE[c] = 1;
-        sum += cf[j * W1 + c] * cb[j * W2 + c + 1];
-      }
-      eCnt[c] = sum;
-    }
-    fm.fill(0);
-    const fDif = new Float64Array(L + 1), starts = [];
-    for (let j = 0; j < k; j++) {
-      const len = clue[j], b = j * W1, nx = (j + 1) * W2, js = [];
-      for (let s = 0; s + len <= L; s++) {
-        const e = s + len;
-        if (eb[e] !== eb[s]) continue;
-        let lOk, lW;
-        if (j === 0) { lOk = fwd[s] === 1; lW = cf[s]; }
-        else { lOk = s >= 1 && line[s - 1] !== F && fwd[b + s - 1] === 1; lW = s >= 1 && line[s - 1] !== F ? cf[b + s - 1] : 0; }
-        if (!lOk) continue;
-        let rOk, rW;
-        if (j === k - 1) { rOk = bwd[k * W2 + e] === 1; rW = cb[k * W2 + e]; }
-        else { rOk = e < L && line[e] !== F && bwd[nx + e + 1] === 1; rW = e < L && line[e] !== F ? cb[nx + e + 1] : 0; }
-        if (!rOk) continue;
-        js.push(s); fm[s]++; fm[e]--;
-        const w = lW * rW; fDif[s] += w; fDif[e] -= w;
-      }
-      starts.push(js);
-    }
-    const out = new Int8Array(L), fCnt = new Float64Array(L);
-    let run = 0, fr = 0;
-    for (let c = 0; c < L; c++) {
-      run += fm[c]; fr += fDif[c]; fCnt[c] = fr;
-      const f = run > 0, e = canE[c] === 1;
-      if (!f && !e) return null;
-      out[c] = f && e ? U : f ? F : E;
-    }
-    return { o: out, s: starts, f: fCnt, e: eCnt, t: cf[k * W1 + L] };
+    bw[b + i] = ok ? 1 : 0;
+   }
   }
-  function cellCosts(cells, fixed) {
-    for (let i = 0; i < L; i++) {
-      if (fixed[i] !== 0) { cFs[i] = cells[i] === F ? 0 : INF; cEs[i] = cells[i] === F ? INF : 0; }
-      else { cFs[i] = cells[i] === F ? 0 : 1; cEs[i] = cells[i] === F ? 1 : 0; }
-    }
-    return [cFs, cEs];
+  cE.fill(0);
+  for (let c = 0; c < L; c++) {
+   if (line[c] === F) continue;
+   for (let j = 0; j <= k; j++) if (fw[j * W1 + c] === 1 && bw[j * W2 + c + 1] === 1) { cE[c] = 1; break; }
   }
-  function minPlace(cF, cE) {
-    CTR.n += 8;
-    for (let i = 0; i < L; i++) { pCF[i + 1] = pCF[i] + cF[i]; pCE[i + 1] = pCE[i] + cE[i]; }
-    for (let i = 0; i <= L; i++) mf[i] = pCE[i];
-    for (let j = 1; j <= k; j++) {
-      const len = clue[j - 1], b = j * W1, pv = (j - 1) * W1;
-      mf[b] = INF;
-      for (let i = 1; i <= L; i++) {
-        let best = mf[b + i - 1] + cE[i - 1], c0 = 0;
-        const s = i - len;
-        if (s >= 0) {
-          const bc = pCF[i] - pCF[s];
-          let cand;
-          if (j === 1) cand = mf[s] + bc;
-          else if (s >= 1) cand = mf[pv + s - 1] + cE[s - 1] + bc;
-          else cand = INF;
-          if (cand < best) { best = cand; c0 = 1; }
-        }
-        mf[b + i] = best; ch[b + i] = c0;
-      }
-    }
-    const cost = mf[k * W1 + L];
-    if (cost >= INF) return null;
-    const place = placeS.fill(E);
-    let j = k, i = L;
-    while (j > 0) {
-      if (ch[j * W1 + i] === 1) {
-        const s = i - clue[j - 1];
-        for (let p = s; p < i; p++) place[p] = F;
-        i = j === 1 ? s : s - 1; j--;
-      } else i--;
-    }
-    return { c: cost, p: place };
+  fm.fill(0);
+  for (let j = 0; j < k; j++) {
+   const len = clue[j], b = j * W1, nx = (j + 1) * W2;
+   for (let s = eL[j]; s <= eH[j]; s++) {
+    const e = s + len; if (e > L) break;
+    if (eb[e] !== eb[s]) continue;
+    const l2 = j === 0 ? fw[s] === 1 : (s >= 1 && line[s - 1] !== F && fw[b + s - 1] === 1);
+    if (!l2) continue;
+    const ro = j === k - 1 ? bw[k * W2 + e] === 1 : (e < L && line[e] !== F && bw[nx + e + 1] === 1);
+    if (!ro) continue;
+    fm[s]++; fm[e]--;
+   }
   }
-  function minCostCells(cF, cE) {
-    CTR.n += 8;
-    for (let i = 0; i < L; i++) { pCF[i + 1] = pCF[i] + cF[i]; pCE[i + 1] = pCE[i] + cE[i]; }
-    for (let i = 0; i <= L; i++) mf[i] = pCE[i];
-    for (let j = 1; j <= k; j++) {
-      const len = clue[j - 1], b = j * W1, pv = (j - 1) * W1;
-      mf[b] = INF;
-      for (let i = 1; i <= L; i++) {
-        let best = mf[b + i - 1] + cE[i - 1];
-        const s = i - len;
-        if (s >= 0) {
-          const bc = pCF[i] - pCF[s];
-          let cand;
-          if (j === 1) cand = mf[s] + bc;
-          else if (s >= 1) cand = mf[pv + s - 1] + cE[s - 1] + bc;
-          else cand = INF;
-          if (cand < best) best = cand;
-        }
-        mf[b + i] = best;
-      }
-    }
-    if (mf[k * W1 + L] >= INF) return null;
-    for (let i = 0; i <= L; i++) mb[k * W2 + i] = pCE[L] - pCE[i];
-    for (let j = k - 1; j >= 0; j--) {
-      const len = clue[j], b = j * W2, nx = (j + 1) * W2;
-      mb[b + L] = INF;
-      for (let i = L - 1; i >= 0; i--) {
-        let best = cE[i] + mb[b + i + 1];
-        const e = i + len;
-        if (e <= L) {
-          const bc = pCF[e] - pCF[i];
-          let cand;
-          if (j === k - 1) cand = bc + mb[k * W2 + e];
-          else if (e < L) cand = bc + cE[e] + mb[nx + e + 1];
-          else cand = INF;
-          if (cand < best) best = cand;
-        }
-        mb[b + i] = best;
-      }
-    }
-    for (let c = 0; c < L; c++) {
-      let best = INF;
-      for (let j = 0; j <= k; j++) {
-        const v = mf[j * W1 + c] + cE[c] + mb[j * W2 + c + 1];
-        if (v < best) best = v;
-      }
-      mcE[c] = best;
-    }
-    mcF.fill(INF);
-    for (let j = 0; j < k; j++) {
-      const len = clue[j], b = j * W1, nx = (j + 1) * W2;
-      for (let s = 0; s + len <= L; s++) {
-        const e = s + len;
-        let left;
-        if (j === 0) left = mf[s];
-        else if (s >= 1) left = mf[b + s - 1] + cE[s - 1];
-        else continue;
-        let right;
-        if (j === k - 1) right = mb[k * W2 + e];
-        else if (e < L) right = cE[e] + mb[nx + e + 1];
-        else continue;
-        const v = left + (pCF[e] - pCF[s]) + right;
-        for (let c = s; c < e; c++) if (v < mcF[c]) mcF[c] = v;
-      }
-    }
-    return { f: mcF, e: mcE, c: mf[k * W1 + L] };
+  let run = 0;
+  for (let c = 0; c < L; c++) {
+   run += fm[c];
+   const f = run > 0, e = cE[c] === 1;
+   if (!f && !e) return false;
+   out[c] = f && e ? U : f ? F : E;
   }
-  return { analyze, cellCosts, minPlace, minCostCells };
+  return true;
+ }
+ function mg(line, pr, pF) {
+  for (let i = 0; i < L; i++) {
+   if (line[i] === F) { wf[i] = 1; we[i] = 0; }
+   else if (line[i] === E) { wf[i] = 0; we[i] = 1; }
+   else { const d = pr[i]; const s = d >= 0 ? 1 / (1 + Math.exp(-d)) : Math.exp(d) / (1 + Math.exp(d)); wf[i] = s; we[i] = 1 - s; }
+  }
+  const bws = [];
+  for (let j = 0; j < k; j++) {
+   const len = clue[j], arr = new Float64Array(eH[j] - eL[j] + 1);
+   let prod = 1, zc = 0;
+   const s0 = eL[j];
+   for (let i = s0; i < s0 + len; i++) { if (wf[i] === 0) zc++; else prod *= wf[i]; }
+   arr[0] = zc > 0 ? 0 : prod;
+   for (let s = s0 + 1; s <= eH[j]; s++) {
+    const oI = s - 1, iI = s + len - 1;
+    if (wf[oI] === 0) zc--; else prod /= wf[oI];
+    if (wf[iI] === 0) zc++; else prod *= wf[iI];
+    arr[s - s0] = zc > 0 ? 0 : prod;
+   }
+   bws.push(arr);
+  }
+  const bW = (j, s) => bws[j][s - eL[j]];
+  cf[0] = 1;
+  for (let i = 1; i <= L; i++) cf[i] = cf[i - 1] * we[i - 1];
+  for (let j = 1; j <= k; j++) {
+   const len = clue[j - 1], b = j * W1, pv = (j - 1) * W1;
+   cf[b] = 0;
+   for (let i = 1; i <= L; i++) {
+    let w = cf[b + i - 1] * we[i - 1];
+    const s = i - len;
+    if (s >= eL[j - 1] && s <= eH[j - 1]) {
+     const bc = bW(j - 1, s);
+     if (bc > 0) w += j === 1 ? cf[s] * bc : (s >= 1 ? cf[pv + s - 1] * we[s - 1] * bc : 0);
+    }
+    cf[b + i] = w;
+   }
+  }
+  const tot = cf[k * W1 + L];
+  if (!(tot > 0)) return 0;
+  cb[k * W2 + L] = 1;
+  for (let i = L - 1; i >= 0; i--) cb[k * W2 + i] = we[i] * cb[k * W2 + i + 1];
+  for (let j = k - 1; j >= 0; j--) {
+   const len = clue[j], b = j * W2, nx = (j + 1) * W2;
+   cb[b + L] = 0;
+   for (let i = L - 1; i >= 0; i--) {
+    let w = we[i] * cb[b + i + 1];
+    if (i >= eL[j] && i <= eH[j]) {
+     const e = i + len;
+     if (e <= L) {
+      const bc = bW(j, i);
+      if (bc > 0) w += j === k - 1 ? bc * cb[k * W2 + e] : (e < L ? bc * we[e] * cb[nx + e + 1] : 0);
+     }
+    }
+    cb[b + i] = w;
+   }
+  }
+  for (let c = 0; c < L; c++) {
+   if (line[c] === F) { pF[c] = 1; continue; }
+   if (line[c] === E) { pF[c] = 0; continue; }
+   let eW = 0;
+   for (let j = 0; j <= k; j++) eW += cf[j * W1 + c] * we[c] * cb[j * W2 + c + 1];
+   let pf = 1 - eW / tot;
+   if (pf < 0) pf = 0; else if (pf > 1) pf = 1;
+   pF[c] = pf;
+  }
+  return tot;
+ }
+ return { an, mg };
 }
-
-function makeSolver(W, H, RC, CC) {
-  CTR.n = 0; CTR.hits = 0; CTR.cs = 0; REG.length = 0;
-  const rowL = RC.map(c => makeLine(c, W));
-  const colL = CC.map(c => makeLine(c, H));
-  const rowBuf = new Int8Array(W), colBuf = new Int8Array(H);
-  function clueMatches(line, clue) {
-    let idx = 0, run = 0;
-    for (let i = 0; i < line.length; i++) {
-      if (line[i] === F) run++;
-      else if (run > 0) { if (clue[idx++] !== run) return false; run = 0; }
+function SP(W, H, RC, CC, wb) {
+ let cwl = wb, lc = 0, mc = 0, pt = 0, nd = 0;
+ const N = W * H;
+ const RL = RC.map(c => ML(c, W)), CL = CC.map(c => ML(c, H));
+ const RB = new Int8Array(W), RO = new Int8Array(W);
+ const CB = new Int8Array(H), CO = new Int8Array(H);
+ const pF = new Float64Array(Math.max(W, H)), pr = new Float64Array(Math.max(W, H));
+ const wk = () => lc + 3 * mc + pt;
+ const ov = () => wk() > cwl;
+ let BG = new Int8Array(N), BU = N, SG = null;
+ const iR = new Uint8Array(H), iC = new Uint8Array(W);
+ const qR = new Int32Array(H), qC = new Int32Array(W);
+ function prp(grid, iRows, iCols, chO) {
+  let rH = 0, rT = 0, rC = 0, cH = 0, cT = 0, cC = 0;
+  iR.fill(0); iC.fill(0);
+  const pR = y => { if (!iR[y]) { qR[rT] = y; rT = (rT + 1) % H; rC++; iR[y] = 1; } };
+  const pC = x => { if (!iC[x]) { qC[cT] = x; cT = (cT + 1) % W; cC++; iC[x] = 1; } };
+  if (iRows === null) { for (let y = 0; y < H; y++) pR(y); } else for (const y of iRows) pR(y);
+  if (iCols === null) { for (let x = 0; x < W; x++) pC(x); } else for (const x of iCols) pC(x);
+  let nCh = 0;
+  while (rC > 0 || cC > 0) {
+   while (rC > 0) {
+    const y = qR[rH]; rH = (rH + 1) % H; rC--; iR[y] = 0;
+    let unk = 0;
+    for (let x = 0; x < W; x++) { const v = grid[y * W + x]; RB[x] = v; if (v === U) unk++; }
+    if (unk === 0) { if (!cM(RB, RC[y])) return { s: 'x', changed: nCh }; continue; }
+    lc++;
+    if (!RL[y].an(RB, RO)) return { s: 'x', changed: nCh };
+    for (let x = 0; x < W; x++) if (RO[x] !== RB[x] && RO[x] !== U) {
+     grid[y * W + x] = RO[x]; nCh++; if (chO) chO.push(y * W + x); pC(x);
     }
-    if (run > 0 && clue[idx++] !== run) return false;
-    return idx === clue.length;
+   }
+   while (cC > 0) {
+    const x = qC[cH]; cH = (cH + 1) % W; cC--; iC[x] = 0;
+    let unk = 0;
+    for (let y = 0; y < H; y++) { const v = grid[y * W + x]; CB[y] = v; if (v === U) unk++; }
+    if (unk === 0) { if (!cM(CB, CC[x])) return { s: 'x', changed: nCh }; continue; }
+    lc++;
+    if (!CL[x].an(CB, CO)) return { s: 'x', changed: nCh };
+    for (let y = 0; y < H; y++) if (CO[y] !== CB[y] && CO[y] !== U) {
+     grid[y * W + x] = CO[y]; nCh++; if (chO) chO.push(y * W + x); pR(y);
+    }
+   }
   }
-  function rowCells(g, y) { for (let x = 0; x < W; x++) rowBuf[x] = g[y * W + x]; return rowBuf; }
-  function colCells(g, x) { for (let y = 0; y < H; y++) colBuf[y] = g[y * W + x]; return colBuf; }
-  function countU(g) { let n = 0; for (let i = 0; i < g.length; i++) if (g[i] === U) n++; return n; }
-
-  function lineSolve(grid, budget, dr0, dc0, reasonOf) {
-    const rd = dr0 || new Uint8Array(H).fill(1);
-    const cd = dc0 || new Uint8Array(W).fill(1);
-    let setCount = 0, more = true;
-    while (more) {
-      more = false;
-      for (let y = 0; y < H; y++) {
-        if (!rd[y]) continue;
-        rd[y] = 0;
-        let unk = 0;
-        for (let x = 0; x < W; x++) { const v = grid[y * W + x]; rowBuf[x] = v; if (v === U) unk++; }
-        if (unk === 0) {
-          if (!clueMatches(rowBuf, RC[y])) {
-            const cc = [];
-            if (reasonOf) for (let x = 0; x < W; x++) cc.push(y * W + x);
-            return { s: 'x', cc };
-          }
-          continue;
-        }
-        const res = rowL[y].analyze(rowBuf);
-        if (!res) {
-          const cc = [];
-          if (reasonOf) for (let x = 0; x < W; x++) if (rowBuf[x] !== U) cc.push(y * W + x);
-          return { s: 'x', cc };
-        }
-        if (CTR.n > budget) return { s: 'u' };
-        let ant = null;
-        if (reasonOf) { ant = []; for (let x = 0; x < W; x++) if (rowBuf[x] !== U) ant.push(y * W + x); }
-        for (let x = 0; x < W; x++) {
-          if (res.o[x] !== rowBuf[x]) {
-            grid[y * W + x] = res.o[x];
-            if (reasonOf) reasonOf[y * W + x] = ant;
-            cd[x] = 1; more = true; setCount++;
-          }
-        }
-      }
-      for (let x = 0; x < W; x++) {
-        if (!cd[x]) continue;
-        cd[x] = 0;
-        let unk = 0;
-        for (let y = 0; y < H; y++) { const v = grid[y * W + x]; colBuf[y] = v; if (v === U) unk++; }
-        if (unk === 0) {
-          if (!clueMatches(colBuf, CC[x])) {
-            const cc = [];
-            if (reasonOf) for (let y = 0; y < H; y++) cc.push(y * W + x);
-            return { s: 'x', cc };
-          }
-          continue;
-        }
-        const res = colL[x].analyze(colBuf);
-        if (!res) {
-          const cc = [];
-          if (reasonOf) for (let y = 0; y < H; y++) if (colBuf[y] !== U) cc.push(y * W + x);
-          return { s: 'x', cc };
-        }
-        if (CTR.n > budget) return { s: 'u' };
-        let ant = null;
-        if (reasonOf) { ant = []; for (let y = 0; y < H; y++) if (colBuf[y] !== U) ant.push(y * W + x); }
-        for (let y = 0; y < H; y++) {
-          if (res.o[y] !== colBuf[y]) {
-            grid[y * W + x] = res.o[y];
-            if (reasonOf) reasonOf[y * W + x] = ant;
-            rd[y] = 1; more = true; setCount++;
-          }
-        }
-      }
-    }
-    for (let i = 0; i < grid.length; i++) if (grid[i] === U) return { s: 'u' };
-    return { s: 'v' };
-  }
-
-  function seed0() {
-    let h = 2166136261 >>> 0;
-    const mix = n => { h ^= n & 0xff; h = Math.imul(h, 16777619); h ^= (n >> 8) & 0xff; h = Math.imul(h, 16777619); };
-    mix(W); mix(H);
-    for (const c of RC) { for (const n of c) mix(n); mix(251); }
-    for (const c of CC) { for (const n of c) mix(n); mix(241); }
-    return h >>> 0;
-  }
-  function rng(seed) {
-    let a = seed >>> 0;
-    return () => {
-      a = (a + 0x6D2B79F5) >>> 0;
-      let t = a;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-  function logOdds(fixed) {
-    const lo = new Float64Array(W * H);
-    for (let y = 0; y < H; y++) {
-      const r = rowL[y].analyze(rowCells(fixed, y));
-      if (!r || r.t === 0) continue;
-      for (let x = 0; x < W; x++) lo[y * W + x] += Math.log((r.f[x] + 0.5) / (r.e[x] + 0.5));
-    }
-    for (let x = 0; x < W; x++) {
-      const r = colL[x].analyze(colCells(fixed, x));
-      if (!r || r.t === 0) continue;
-      for (let y = 0; y < H; y++) lo[y * W + x] += Math.log((r.f[y] + 0.5) / (r.e[y] + 0.5));
-    }
-    return lo;
-  }
-  function fixedMasks(fixed) {
-    const rF = [], cF = [];
-    for (let y = 0; y < H; y++) { const a = new Uint8Array(W); for (let x = 0; x < W; x++) a[x] = fixed[y * W + x] !== U ? 1 : 0; rF.push(a); }
-    for (let x = 0; x < W; x++) { const a = new Uint8Array(H); for (let y = 0; y < H; y++) a[y] = fixed[y * W + x] !== U ? 1 : 0; cF.push(a); }
-    return [rF, cF];
-  }
-  function makeICM(fixed, guideIn, rand) {
-    const [rF, cF] = fixedMasks(fixed);
-    const guide = guideIn ? guideIn.slice() : new Int8Array(W * H);
-    if (guideIn) { for (let i = 0; i < guide.length; i++) if (fixed[i] !== U) guide[i] = fixed[i]; }
-    const rMC = new Array(H).fill(null), cMC = new Array(W).fill(null);
-    const rD = new Uint8Array(H).fill(1), cD = new Uint8Array(W).fill(1);
-    const tF = new Float64Array(Math.max(W, H)), tE = new Float64Array(Math.max(W, H));
-    function refR(y) { const [a, b] = rowL[y].cellCosts(rowCells(guide, y), rF[y]); rMC[y] = rowL[y].minCostCells(a, b); rD[y] = 0; }
-    function refC(x) { const [a, b] = colL[x].cellCosts(colCells(guide, x), cF[x]); cMC[x] = colL[x].minCostCells(a, b); cD[x] = 0; }
-    function total() {
-      let t = 0;
-      for (let y = 0; y < H; y++) { if (rD[y]) refR(y); t += rMC[y] ? rMC[y].c : INF; }
-      for (let x = 0; x < W; x++) { if (cD[x]) refC(x); t += cMC[x] ? cMC[x].c : INF; }
-      return t;
-    }
-    function repair(isRow, idx, T) {
-      const pc = isRow ? W : H;
-      const own = (isRow ? rowCells(guide, idx) : colCells(guide, idx)).slice();
-      const ownF = isRow ? rF[idx] : cF[idx];
-      for (let pi = 0; pi < pc; pi++) {
-        if (isRow) { if (cD[pi]) refC(pi); } else if (rD[pi]) refR(pi);
-        const mc = isRow ? cMC[pi] : rMC[pi];
-        const g = own[pi];
-        let sF, sE;
-        if (!mc) { sF = INF; sE = INF; }
-        else if (g === E) { sF = Math.min(mc.f[idx] - 1, mc.e[idx] + 1); sE = Math.min(mc.f[idx], mc.e[idx]); }
-        else { sF = Math.min(mc.f[idx], mc.e[idx]); sE = Math.min(mc.f[idx] + 1, mc.e[idx] - 1); }
-        tF[pi] = sF + (T ? (rand() * 2 - 1) * T : 0);
-        tE[pi] = sE + (T ? (rand() * 2 - 1) * T : 0);
-        if (ownF[pi]) { if (g === F) tE[pi] = INF; else tF[pi] = INF; }
-      }
-      const mp = (isRow ? rowL[idx] : colL[idx]).minPlace(tF.subarray(0, pc), tE.subarray(0, pc));
-      if (!mp) return false;
-      let changed = false;
-      for (let pi = 0; pi < pc; pi++) {
-        const gi = isRow ? idx * W + pi : pi * W + idx;
-        if (guide[gi] !== mp.p[pi]) {
-          guide[gi] = mp.p[pi]; changed = true;
-          if (isRow) cD[pi] = 1; else rD[pi] = 1;
-        }
-      }
-      if (changed) { if (isRow) rD[idx] = 1; else cD[idx] = 1; }
-      return changed;
-    }
-    function sweep(T) {
-      const order = [];
-      for (let y = 0; y < H; y++) order.push(y);
-      for (let x = 0; x < W; x++) order.push(H + x);
-      for (let i = order.length - 1; i > 0; i--) {
-        const j = (rand() * (i + 1)) | 0;
-        const t = order[i]; order[i] = order[j]; order[j] = t;
-      }
-      let changed = false;
-      for (const o of order) {
-        if (o < H) { if (repair(true, o, T)) changed = true; }
-        else if (repair(false, o - H, T)) changed = true;
-      }
-      return changed;
-    }
-    function conf() {
-      const cf = new Float64Array(W * H);
-      const fd = (mc, pos, g) => {
-        if (!mc) return 0;
-        const nv = g === F ? Math.min(mc.e[pos] - 1, mc.f[pos] + 1) : Math.min(mc.f[pos] - 1, mc.e[pos] + 1);
-        return nv - mc.c;
-      };
-      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-        const i = y * W + x;
-        if (fixed[i] !== U) continue;
-        cf[i] = fd(rMC[y], x, guide[i]) + fd(cMC[x], y, guide[i]);
-      }
-      return cf;
-    }
-    return { guide, total, sweep, conf, setGuide(g) { guide.set(g); rD.fill(1); cD.fill(1); } };
-  }
-
-  function anneal(fixed, budget, salt) {
-    const lo = logOdds(fixed);
-    const rand = rng((seed0() ^ Math.imul(salt + 1, 2654435761) ^ 0x9e3779b9) >>> 0);
-    const init = new Int8Array(W * H);
-    for (let i = 0; i < init.length; i++) init[i] = fixed[i] !== U ? fixed[i] : (lo[i] + (rand() - 0.5) > 0 ? F : E);
-    const icm = makeICM(fixed, init, rand);
-    const work0 = CTR.n, span = Math.max(1, budget - work0);
-    let total = icm.total(), best = total, bestG = icm.guide.slice();
-    let sinceBest = 0, reheats = 0, reheatLeft = 0;
-    while (total > 0 && CTR.n <= budget) {
-      const frac = (CTR.n - work0) / span;
-      let T = 4 * Math.pow(0.02, frac);
-      if (reheatLeft > 0) { T = Math.max(T, 2.4 * Math.pow(0.95, 60 - reheatLeft)); reheatLeft--; }
-      if (sinceBest > 25) {
-        reheats++;
-        icm.setGuide(bestG);
-        total = icm.total();
-        sinceBest = 0; reheatLeft = 60;
-      }
-      icm.sweep(T);
-      total = icm.total();
-      sinceBest++;
-      if (total < best) { best = total; bestG = icm.guide.slice(); sinceBest = 0; }
-    }
-    return { grid: bestG, solved: best === 0, cost: best };
-  }
-
-  function cbj(startGrid, budget, initGuide, salt) {
-    const reasonOf = new Array(W * H).fill(null);
-    const rootGrid = new Int8Array(W * H);
-    const r0 = lineSolve(rootGrid, budget, null, null, reasonOf);
-    if (r0.s === 'v') return { grid: rootGrid, solved: true };
-    if (r0.s === 'x') return { grid: rootGrid, solved: false };
-    const rootSet = new Uint8Array(W * H);
-    for (let i = 0; i < rootGrid.length; i++) if (rootGrid[i] !== U) rootSet[i] = 1;
-    const activity = new Float64Array(W * H);
-    const dSet = new Set();
-    let frames = [], grid = rootGrid.slice(), guide = initGuide || null;
-    let order = [], orderPos = 0, sinceICM = 999, nodes = 0;
-    let bj = 0, rl = 800, restarts = 0;
-    let best = rootGrid.slice(), bestU = countU(rootGrid);
-
-    function expand(cc, trialReasons) {
-      const res = new Set(), seen = new Set(), work = cc.slice();
-      while (work.length) {
-        const c = work.pop();
-        if (seen.has(c)) continue;
-        seen.add(c);
-        if (dSet.has(c)) { res.add(c); continue; }
-        if (rootSet[c]) continue;
-        const r = (trialReasons && trialReasons[c]) || reasonOf[c];
-        if (r) for (const a of r) work.push(a);
-      }
-      return res;
-    }
-    function propagate(cell) {
-      const dr = new Uint8Array(H), dc = new Uint8Array(W);
-      dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
-      return lineSolve(grid, budget, dr, dc, reasonOf);
-    }
-    function handleConflict(cc) {
-      let cs = expand(cc, null);
-      for (const c of cs) activity[c] += 1;
-      while (true) {
-        bj++;
-        if (bj > rl) {
-          restarts++;
-          rl = Math.floor(rl * 1.6) + 50;
-          bj = 0;
-          frames = []; dSet.clear();
-          grid = rootGrid.slice();
-          order = []; orderPos = 0; sinceICM = 999;
-          return 'r';
-        }
-        let fi = -1;
-        for (let i = frames.length - 1; i >= 0; i--) if (cs.has(frames[i].cell)) { fi = i; break; }
-        if (fi < 0) return 'x';
-        while (frames.length - 1 > fi) dSet.delete(frames.pop().cell);
-        const f = frames[fi];
-        if (!f.flipped) {
-          f.flipped = true;
-          f.cs = cs;
-          grid = f.before.slice();
-          f.value = f.value === F ? E : F;
-          grid[f.cell] = f.value;
-          reasonOf[f.cell] = null;
-          const r = propagate(f.cell);
-          if (r.s === 'v') return 'v';
-          if (r.s === 'x') {
-            cs = expand(r.cc || [], null);
-            for (const c of cs) activity[c] += 1;
-            continue;
-          }
-          return 'o';
-        }
-        for (const c of f.cs) cs.add(c);
-        cs.delete(f.cell);
-        dSet.delete(f.cell);
-        frames.pop();
-      }
-    }
-    function probeRound(cands) {
-      const tR = new Array(W * H).fill(null);
-      for (const cell of cands) {
-        if (grid[cell] !== U) continue;
-        if (CTR.n > budget) return 'o';
-        const maj = guide[cell], min = maj === F ? E : F;
-        let fv = -1, fr = null;
-        for (const v of [min, maj]) {
-          const trial = grid.slice();
-          trial[cell] = v;
-          tR.fill(null);
-          const dr = new Uint8Array(H), dc = new Uint8Array(W);
-          dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
-          const r = lineSolve(trial, budget, dr, dc, tR);
-          if (r.s === 'v') { grid = trial; return 'v'; }
-          if (r.s === 'x') { fv = v === F ? E : F; fr = [...expand(r.cc || [], tR)]; break; }
-        }
-        if (fv >= 0) {
-          grid[cell] = fv;
-          reasonOf[cell] = fr;
-          const r = propagate(cell);
-          if (r.s === 'v') return 'v';
-          if (r.s === 'x') return handleConflict(r.cc || []);
-        }
-      }
-      return 'o';
-    }
-    while (CTR.n <= budget) {
-      if (countU(grid) === 0) return { grid, solved: true };
-      if (orderPos >= order.length || sinceICM >= 16) {
-        nodes++;
-        const rand = rng((seed0() ^ Math.imul(nodes + 7 + salt * 131, 2654435761)) >>> 0);
-        const icm = makeICM(grid, guide, rand);
-        if (!guide) {
-          const lo = logOdds(grid);
-          for (let i = 0; i < icm.guide.length; i++) if (grid[i] === U) icm.guide[i] = lo[i] > 0 ? F : E;
-        }
-        const slice = guide ? 250000 : 1500000;
-        const w0 = CTR.n;
-        let tot = icm.total(), last = INF;
-        while (tot > 0 && CTR.n - w0 <= slice && CTR.n <= budget) {
-          const changed = icm.sweep(0);
-          tot = icm.total();
-          if (!changed || last - tot < 2) break;
-          last = tot;
-        }
-        guide = icm.guide;
-        if (tot === 0) {
-          const g = guide.slice();
-          for (let i = 0; i < g.length; i++) if (grid[i] !== U) g[i] = grid[i];
-          return { grid: g, solved: true };
-        }
-        const cf = icm.conf();
-        order = [];
-        for (let i = 0; i < grid.length; i++) if (grid[i] === U) order.push(i);
-        order.sort((a, b) => (cf[b] + activity[b]) - (cf[a] + activity[a]) || a - b);
-        orderPos = 0; sinceICM = 0;
-        const unk = countU(grid);
-        if (unk < bestU) { bestU = unk; best = grid.slice(); }
-        if (order.length === 0) continue;
-        let ph = 'o';
-        if (unk < 2200) {
-          for (let pass = 0; pass < 3 && ph === 'o'; pass++) {
-            const before = countU(grid);
-            ph = probeRound(order);
-            if (ph !== 'o') break;
-            if (countU(grid) === before) break;
-          }
-        } else ph = probeRound(order.slice(0, 60));
-        if (ph === 'v') return { grid, solved: true };
-        if (ph === 'x') break;
-        if (ph === 'r') continue;
-      }
-      let cell = -1;
-      while (orderPos < order.length) {
-        const c = order[orderPos++];
-        if (grid[c] === U) { cell = c; break; }
-      }
-      if (cell < 0) { sinceICM = 999; continue; }
-      const frame = { cell, value: guide[cell], before: grid.slice(), flipped: false, cs: null };
-      frames.push(frame);
-      dSet.add(cell);
-      reasonOf[cell] = null;
-      grid[cell] = frame.value;
-      sinceICM++;
-      const r = propagate(cell);
-      if (r.s === 'v') return { grid, solved: true };
-      if (r.s === 'x') {
-        const h = handleConflict(r.cc || []);
-        if (h === 'v') return { grid, solved: true };
-        if (h === 'x') break;
-      }
-    }
-    return { grid: best, solved: false };
-  }
-
-  function verify(g) {
-    for (let y = 0; y < H; y++) if (!clueMatches(rowCells(g, y), RC[y])) return false;
-    for (let x = 0; x < W; x++) if (!clueMatches(colCells(g, x), CC[x])) return false;
-    return true;
-  }
-  function search(budget) {
-    const root = new Int8Array(W * H);
-    const r0 = lineSolve(root, budget, null, null, null);
-    if (r0.s === 'v') return { grid: root, solved: true };
-    if (r0.s === 'x') return { grid: root, solved: false };
-    let fallback = root;
-    for (let round = 0; round < 3 && CTR.n <= budget; round++) {
-      const saB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 0 ? 0.3 : 0.25)));
-      const sa = anneal(root, saB, round);
-      if (sa.solved && verify(sa.grid)) return { grid: sa.grid, solved: true };
-      fallback = sa.grid;
-      const cbjB = Math.min(budget, CTR.n + Math.floor((budget - CTR.n) * (round === 2 ? 1 : 0.55)));
-      const dec = cbj(root, cbjB, sa.grid, round);
-      if (dec.solved && verify(dec.grid)) return { grid: dec.grid, solved: true };
-      if (countU(dec.grid) < countU(fallback)) fallback = dec.grid;
-    }
-    return { grid: fallback, solved: false };
-  }
-  return { search, work: () => CTR.n };
-}
-
-function readPuzzle(text) {
-  const lines = text.trim().split('\n');
-  const [W, H] = lines[0].split(' ').map(Number);
-  const clue = l => {
-    const t = l.trim();
-    return t === '0' || t === '' ? [] : t.split(/\s+/).map(Number).filter(x => x > 0);
-  };
-  return { W, H, rows: lines.slice(1, 1 + H).map(clue), cols: lines.slice(1 + H, 1 + H + W).map(clue) };
-}
-function gridText(W, H, grid) {
-  const rows = [];
+  return { s: 'u', changed: nCh };
+ }
+ function cM(line, clue) {
+  let idx = 0, run = 0;
+  for (let i = 0; i < line.length; i++) { if (line[i] === F) run++; else if (run > 0) { if (clue[idx++] !== run) return false; run = 0; } }
+  if (run > 0 && clue[idx++] !== run) return false;
+  return idx === clue.length;
+ }
+ function vF(g) {
+  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) RB[x] = g[y * W + x]; if (!RL[y].an(RB, RO)) return false; for (let x = 0; x < W; x++) if (RO[x] !== RB[x]) return false; }
+  for (let x = 0; x < W; x++) { for (let y = 0; y < H; y++) CB[y] = g[y * W + x]; if (!CL[x].an(CB, CO)) return false; for (let y = 0; y < H; y++) if (CO[y] !== CB[y]) return false; }
+  return true;
+ }
+ function nB() { return { rm: new Float64Array(N), cm: new Float64Array(N), lo: new Float64Array(N) }; }
+ function cB(bp) { return { rm: bp.rm.slice(), cm: bp.cm.slice(), lo: bp.lo.slice() }; }
+ let DA = 0.75;
+ function bS(grid, bp) {
+  let mD = 0;
   for (let y = 0; y < H; y++) {
-    let s = '';
-    for (let x = 0; x < W; x++) s += grid[y * W + x] === F ? '#' : '.';
-    rows.push(s);
+   for (let x = 0; x < W; x++) { RB[x] = grid[y * W + x]; pr[x] = bp.cm[y * W + x]; }
+   mc++;
+   const tot = RL[y].mg(RB, pr, pF);
+   if (!(tot > 0)) continue;
+   for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    if (grid[i] !== U) continue;
+    const pf = Math.min(1 - 1e-9, Math.max(1e-9, pF[x]));
+    const tg = Math.log(pf / (1 - pf)) - bp.cm[i];
+    const nv = bp.rm[i] + DA * (tg - bp.rm[i]);
+    const d = Math.abs(nv - bp.rm[i]); if (d > mD) mD = d;
+    bp.rm[i] = Math.max(-25, Math.min(25, nv));
+   }
   }
-  return rows.join('\n') + '\n';
+  for (let x = 0; x < W; x++) {
+   for (let y = 0; y < H; y++) { CB[y] = grid[y * W + x]; pr[y] = bp.rm[y * W + x]; }
+   mc++;
+   const tot = CL[x].mg(CB, pr, pF);
+   if (!(tot > 0)) continue;
+   for (let y = 0; y < H; y++) {
+    const i = y * W + x;
+    if (grid[i] !== U) continue;
+    const pf = Math.min(1 - 1e-9, Math.max(1e-9, pF[y]));
+    const tg = Math.log(pf / (1 - pf)) - bp.rm[i];
+    const nv = bp.cm[i] + DA * (tg - bp.cm[i]);
+    const d = Math.abs(nv - bp.cm[i]); if (d > mD) mD = d;
+    bp.cm[i] = Math.max(-25, Math.min(25, nv));
+   }
+  }
+  for (let i = 0; i < N; i++) bp.lo[i] = bp.rm[i] + bp.cm[i];
+  return mD;
+ }
+ function bR(grid, bp, ms, eps = 0.02) {
+  for (let s = 0; s < ms; s++) if (bS(grid, bp) < eps) break;
+ }
+ const mV = new Int8Array(N), mS = new Int32Array(N);
+ let stmp = 0;
+ const chF = [], chE = [];
+ function pS(grid, cands, unk) {
+  const ded = new Map(), imp = new Map();
+  let tr = 0;
+  for (const cell of cands) {
+   if (grid[cell] !== U) continue;
+   if ((tr & 63) === 0 && ov()) break;
+   const y = (cell / W) | 0, x = cell % W;
+   const gF = grid.slice(); gF[cell] = F; chF.length = 0;
+   const rF = prp(gF, [y], [x], chF); tr++;
+   if (rF.s !== 'x' && unk - 1 - rF.changed === 0) { grid.set(gF); pt += tr; return { s: 'v', impact: imp, deductions: 0, unkDelta: unk }; }
+   const gE = grid.slice(); gE[cell] = E; chE.length = 0;
+   const rE = prp(gE, [y], [x], chE); tr++;
+   if (rE.s !== 'x' && unk - 1 - rE.changed === 0) { grid.set(gE); pt += tr; return { s: 'v', impact: imp, deductions: 0, unkDelta: unk }; }
+   imp.set(cell, [rF.s === 'x' ? -1 : rF.changed, rE.s === 'x' ? -1 : rE.changed]);
+   if (rF.s === 'x' && rE.s === 'x') { pt += tr; return { s: 'x', impact: imp, deductions: 0, unkDelta: 0 }; }
+   if (rF.s === 'x') { ded.set(cell, E); continue; }
+   if (rE.s === 'x') { ded.set(cell, F); continue; }
+   stmp++;
+   for (const c of chE) { mS[c] = stmp; mV[c] = gE[c]; }
+   for (const c of chF) {
+    if (c === cell) continue;
+    if (mS[c] === stmp && mV[c] === gF[c]) ded.set(c, gF[c]);
+   }
+  }
+  pt += tr;
+  if (ded.size === 0) return { s: 'u', impact: imp, deductions: 0, unkDelta: 0 };
+  const rows = [], cols = []; const sR = new Set(), sC = new Set();
+  let ap = 0;
+  for (const [c, v] of ded) {
+   if (grid[c] === U) {
+    grid[c] = v; ap++;
+    const y = (c / W) | 0, x = c % W;
+    if (!sR.has(y)) { sR.add(y); rows.push(y); }
+    if (!sC.has(x)) { sC.add(x); cols.push(x); }
+   } else if (grid[c] !== v) return { s: 'x', impact: imp, deductions: 0, unkDelta: 0 };
+  }
+  const r = prp(grid, rows, cols, null);
+  if (r.s === 'x') return { s: 'x', impact: imp, deductions: ap, unkDelta: 0 };
+  return { s: 'u', impact: imp, deductions: ap, unkDelta: ap + r.changed };
+ }
+ function cF(grid, bp, mU, mC) {
+  const unc = [], cnf = [];
+  for (let i = 0; i < N; i++) {
+   if (grid[i] !== U) continue;
+   const a = Math.abs(bp.lo[i]);
+   unc.push([a, i]); cnf.push([a, i]);
+  }
+  unc.sort((a, b) => a[0] - b[0]);
+  cnf.sort((a, b) => b[0] - a[0]);
+  const out = [], seen = new Set();
+  for (let i = 0; i < Math.min(mU, unc.length); i++) { out.push(unc[i][1]); seen.add(unc[i][1]); }
+  for (let i = 0; i < Math.min(mC, cnf.length); i++) { if (!seen.has(cnf[i][1])) out.push(cnf[i][1]); }
+  return out;
+ }
+ let hS = 2166136261 >>> 0;
+ const mix = n => { hS ^= n & 0xff; hS = Math.imul(hS, 16777619); hS ^= (n >> 8) & 0xff; hS = Math.imul(hS, 16777619); };
+ mix(W); mix(H);
+ for (const c of RC) { for (const n of c) mix(n); mix(251); }
+ for (const c of CC) { for (const n of c) mix(n); mix(241); }
+ function mR(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+ const CT = 5.0, BA = 24;
+ function df(grid, bp, unk, dep, nL, rnd) {
+  if (SG) return true;
+  if (ov()) return false;
+  nd++;
+  if (nd > nL) return false;
+  if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+  if (unk < BU) { BU = unk; BG = grid.slice(); }
+  let imp = null;
+  for (let it = 0; it < 4; it++) {
+   bR(grid, bp, it === 0 ? 8 : 3);
+   const cands = unk <= 400 ? aU(grid) : cF(grid, bp, 160, 40);
+   const r = pS(grid, cands, unk);
+   if (r.s === 'v') { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+   if (r.s === 'x') return false;
+   imp = r.impact;
+   unk -= r.unkDelta;
+   if (unk < BU) { BU = unk; BG = grid.slice(); }
+   if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+   if (r.deductions === 0) break;
+   if (ov()) return false;
+  }
+  const LO = bp.lo;
+  let mA = -1, cC = -1;
+  for (let i = 0; i < N; i++) if (grid[i] === U) { const a = Math.abs(LO[i]); if (a > mA) { mA = a; cC = i; } }
+  if (mA >= CT) {
+   const gd = [];
+   for (let i = 0; i < N; i++) if (grid[i] === U && Math.abs(LO[i]) >= CT) gd.push(i);
+   gd.sort((a, b) => Math.abs(LO[b]) - Math.abs(LO[a]));
+   return de(grid, bp, unk, gd, gd.map(c => LO[c] >= 0 ? F : E), 0, BA, dep, nL, rnd);
+  }
+  let cell = -1, pref = F;
+  if (imp && imp.size) {
+   let bs = -1;
+   for (const [c, [a, b]] of imp) {
+    if (grid[c] !== U) continue;
+    const ia = a < 0 ? 10000 : a, ib = b < 0 ? 10000 : b;
+    const sc = (ia + 1) * (ib + 1) + Math.min(ia, ib) * 8 - Math.abs(LO[c]);
+    if (sc > bs) { bs = sc; cell = c; }
+   }
+   if (cell >= 0) pref = LO[cell] >= 0 ? F : E;
+  }
+  if (cell < 0) { cell = cC; pref = LO[cell] >= 0 ? F : E; }
+  if (rnd && rnd() < 0.05) pref = pref === F ? E : F;
+  const y = (cell / W) | 0, x = cell % W;
+  for (const v of [pref, pref === F ? E : F]) {
+   const ch = grid.slice();
+   ch[cell] = v;
+   const r = prp(ch, [y], [x], null);
+   if (r.s === 'x') continue;
+   const cU = unk - 1 - r.changed;
+   if (cU === 0) { if (vF(ch)) { SG = ch; return true; } continue; }
+   if (df(ch, cB(bp), cU, dep + 1, nL, rnd)) return true;
+   if (ov()) return false;
+  }
+  return false;
+ }
+ function de(grid, bp, unk, gd, pf, gp, left, dep, nL, rnd) {
+  if (SG) return true;
+  if (ov()) return false;
+  nd++;
+  if (nd > nL) return false;
+  if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+  if (unk < BU) { BU = unk; BG = grid.slice(); }
+  while (gp < gd.length && grid[gd[gp]] !== U) gp++;
+  if (left <= 0 || gp >= gd.length) return df(grid, cB(bp), unk, dep, nL, rnd);
+  const cell = gd[gp];
+  let pref = pf[gp];
+  if (rnd && rnd() < 0.03) pref = pref === F ? E : F;
+  const y = (cell / W) | 0, x = cell % W;
+  for (const v of [pref, pref === F ? E : F]) {
+   const ch = grid.slice();
+   ch[cell] = v;
+   const r = prp(ch, [y], [x], null);
+   if (r.s === 'x') continue;
+   const cU = unk - 1 - r.changed;
+   if (cU === 0) { if (vF(ch)) { SG = ch; return true; } continue; }
+   if (de(ch, bp, cU, gd, pf, gp + 1, left - 1, dep + 1, nL, rnd)) return true;
+   if (ov()) return false;
+  }
+  return false;
+ }
+ const rOf = new Array(N).fill(null), rSet = new Uint8Array(N), act = new Float64Array(N);
+ function pR(grid, iRows, iCols, store, chO) {
+  store = store || rOf;
+  let rH = 0, rT = 0, rC = 0, cH = 0, cT = 0, cC = 0;
+  iR.fill(0); iC.fill(0);
+  const puR = y => { if (!iR[y]) { qR[rT] = y; rT = (rT + 1) % H; rC++; iR[y] = 1; } };
+  const puC = x => { if (!iC[x]) { qC[cT] = x; cT = (cT + 1) % W; cC++; iC[x] = 1; } };
+  if (iRows === null) { for (let y = 0; y < H; y++) puR(y); } else for (const y of iRows) puR(y);
+  if (iCols === null) { for (let x = 0; x < W; x++) puC(x); } else for (const x of iCols) puC(x);
+  let nCh = 0;
+  while (rC > 0 || cC > 0) {
+   while (rC > 0) {
+    const y = qR[rH]; rH = (rH + 1) % H; rC--; iR[y] = 0;
+    let unk = 0;
+    for (let x = 0; x < W; x++) { const v = grid[y * W + x]; RB[x] = v; if (v === U) unk++; }
+    if (unk === 0) {
+     if (!cM(RB, RC[y])) { const cc = []; for (let x = 0; x < W; x++) cc.push(y * W + x); return { s: 'x', changed: nCh, cc }; }
+     continue;
+    }
+    lc++;
+    if (!RL[y].an(RB, RO)) { const cc = []; for (let x = 0; x < W; x++) if (RB[x] !== U) cc.push(y * W + x); return { s: 'x', changed: nCh, cc }; }
+    let ant = null;
+    for (let x = 0; x < W; x++) if (RO[x] !== RB[x] && RO[x] !== U) {
+     if (!ant) { ant = []; for (let x2 = 0; x2 < W; x2++) if (RB[x2] !== U) ant.push(y * W + x2); }
+     grid[y * W + x] = RO[x]; store[y * W + x] = ant; nCh++; if (chO) chO.push(y * W + x); puC(x);
+    }
+   }
+   while (cC > 0) {
+    const x = qC[cH]; cH = (cH + 1) % W; cC--; iC[x] = 0;
+    let unk = 0;
+    for (let y = 0; y < H; y++) { const v = grid[y * W + x]; CB[y] = v; if (v === U) unk++; }
+    if (unk === 0) {
+     if (!cM(CB, CC[x])) { const cc = []; for (let y = 0; y < H; y++) cc.push(y * W + x); return { s: 'x', changed: nCh, cc }; }
+     continue;
+    }
+    lc++;
+    if (!CL[x].an(CB, CO)) { const cc = []; for (let y = 0; y < H; y++) if (CB[y] !== U) cc.push(y * W + x); return { s: 'x', changed: nCh, cc }; }
+    let ant = null;
+    for (let y = 0; y < H; y++) if (CO[y] !== CB[y] && CO[y] !== U) {
+     if (!ant) { ant = []; for (let y2 = 0; y2 < H; y2++) if (CB[y2] !== U) ant.push(y2 * W + x); }
+     grid[y * W + x] = CO[y]; store[y * W + x] = ant; nCh++; if (chO) chO.push(y * W + x); puR(y);
+    }
+   }
+  }
+  return { s: 'u', changed: nCh, cc: null };
+ }
+ function ex(cc, dS, tR, leaf) {
+  const res = new Set(), seen = new Set(), stk = cc.slice();
+  let pops = 0;
+  while (stk.length) {
+   const c = stk.pop();
+   if (++pops > 25000) { const all = new Set(dS); all.delete(leaf); return all; }
+   if (seen.has(c)) continue;
+   seen.add(c);
+   if (c === leaf) continue;
+   if (dS.has(c)) { res.add(c); continue; }
+   if (rSet[c]) continue;
+   const r = (tR && tR[c]) || rOf[c];
+   if (r) for (const a of r) stk.push(a);
+  }
+  return res;
+ }
+ const sF = new Array(N).fill(null), sE = new Array(N).fill(null);
+ const uF = [], uE = [];
+ function cS(store, tch) { for (const c of tch) store[c] = null; tch.length = 0; }
+ function pC(grid, cands, unk, dS) {
+  const ded = [], imp = new Map();
+  let tr = 0;
+  for (const cell of cands) {
+   if (grid[cell] !== U) continue;
+   if ((tr & 63) === 0 && ov()) break;
+   const y = (cell / W) | 0, x = cell % W;
+   cS(sF, uF); cS(sE, uE);
+   const gF = grid.slice(); gF[cell] = F; chF.length = 0;
+   const rF = pR(gF, [y], [x], sF, chF); tr++;
+   if (rF.s !== 'x' && unk - 1 - rF.changed === 0) { grid.set(gF); pt += tr; return { s: 'v', impact: imp, unkDelta: unk, conflictSet: null }; }
+   const gE = grid.slice(); gE[cell] = E; chE.length = 0;
+   const rE = pR(gE, [y], [x], sE, chE); tr++;
+   if (rE.s !== 'x' && unk - 1 - rE.changed === 0) { grid.set(gE); pt += tr; return { s: 'v', impact: imp, unkDelta: unk, conflictSet: null }; }
+   imp.set(cell, [rF.s === 'x' ? -1 : rF.changed, rE.s === 'x' ? -1 : rE.changed]);
+   if (rF.s === 'x' && rE.s === 'x') {
+    const cs = new Set([...ex(rF.cc || [], dS, sF, cell), ...ex(rE.cc || [], dS, sE, cell)]);
+    pt += tr;
+    return { s: 'x', impact: imp, unkDelta: 0, conflictSet: cs };
+   }
+   if (rF.s === 'x') { ded.push({ cell, value: E, reason: [...ex(rF.cc || [], dS, sF, cell)] }); continue; }
+   if (rE.s === 'x') { ded.push({ cell, value: F, reason: [...ex(rE.cc || [], dS, sE, cell)] }); continue; }
+   stmp++;
+   for (const c of chE) { mS[c] = stmp; mV[c] = gE[c]; }
+   const cons = [];
+   for (const c of chF) {
+    if (c === cell) continue;
+    if (mS[c] === stmp && mV[c] === gF[c]) cons.push(c);
+   }
+   if (cons.length) {
+    const reason = [...new Set([...ex(cons, dS, sF, cell), ...ex(cons, dS, sE, cell)])];
+    for (const c of cons) ded.push({ cell: c, value: gF[c], reason });
+   }
+  }
+  pt += tr;
+  if (ded.length === 0) return { s: 'u', impact: imp, unkDelta: 0, conflictSet: null };
+  const rows = [], cols = []; const sR = new Set(), sC = new Set();
+  let ap = 0;
+  const sD = new Map();
+  for (const d of ded) {
+   if (sD.has(d.cell) && sD.get(d.cell) !== d.value) return { s: 'x', impact: imp, unkDelta: 0, conflictSet: new Set(d.reason) };
+   sD.set(d.cell, d.value);
+  }
+  for (const d of ded) {
+   if (grid[d.cell] === U) {
+    grid[d.cell] = d.value; rOf[d.cell] = d.reason; ap++;
+    const y = (d.cell / W) | 0, x = d.cell % W;
+    if (!sR.has(y)) { sR.add(y); rows.push(y); }
+    if (!sC.has(x)) { sC.add(x); cols.push(x); }
+   } else if (grid[d.cell] !== d.value) {
+    return { s: 'x', impact: imp, unkDelta: 0, conflictSet: new Set(d.reason) };
+   }
+  }
+  const r = pR(grid, rows, cols);
+  if (r.s === 'x') return { s: 'x', impact: imp, unkDelta: 0, conflictSet: ex(r.cc || [], dS, null, -1) };
+  return { s: 'u', impact: imp, unkDelta: ap + r.changed, conflictSet: null };
+ }
+ const EG = 350;
+ function sC(rG, rU, cfg) {
+  DA = cfg.damp;
+  cwl = cfg.localLimit;
+  const lL = cfg.localLimit;
+  let grid = rG.slice(), unk = rU, bp = nB();
+  if (cfg.noise) { const r0 = mR(cfg.seed); for (let i = 0; i < N; i++) bp.rm[i] = (r0() - 0.5) * cfg.noise; }
+  const rnd = cfg.rand, dS = new Set();
+  let fr = [], bjs = 0;
+  const bjL = cfg.bjLimit;
+  let gd = null, pf = null, gp = 0, gU = -1, lI = null;
+  function nBst() { if (unk < BU) { BU = unk; BG = grid.slice(); } }
+  function hC(csIn) {
+   let cs = csIn;
+   for (const c of cs) act[c] += 1;
+   while (true) {
+    bjs++;
+    if (bjs > bjL) return 'r';
+    let fi = -1;
+    for (let i = fr.length - 1; i >= 0; i--) if (cs.has(fr[i].cell)) { fi = i; break; }
+    if (fi < 0) return 'x';
+    while (fr.length - 1 > fi) dS.delete(fr.pop().cell);
+    const f = fr[fi];
+    if (!f.flipped) {
+     f.flipped = true;
+     f.conflictSet = cs;
+     grid = f.before.slice();
+     bp = cB(f.bpBefore);
+     unk = f.unkBefore;
+     f.value = f.value === F ? E : F;
+     grid[f.cell] = f.value; unk--;
+     rOf[f.cell] = null;
+     const r = pR(grid, [(f.cell / W) | 0], [f.cell % W]);
+     unk -= r.changed;
+     if (r.s !== 'x' && unk === 0) { if (vF(grid)) { SG = grid.slice(); return 'v'; } }
+     if (r.s === 'x') { cs = ex(r.cc || [], dS, null, -1); for (const c of cs) act[c] += 1; continue; }
+     nBst();
+     gd = f.guide; pf = f.prefs; gp = f.gpos + 1; gU = f.guideUnk;
+     return 'o';
+    }
+    for (const c of f.conflictSet) cs.add(c);
+    cs.delete(f.cell);
+    dS.delete(f.cell);
+    fr.pop();
+   }
+  }
+  function rf() {
+   for (let it = 0; it < 4; it++) {
+    bR(grid, bp, it === 0 ? 7 : 3, 0.04);
+    let cands;
+    if (unk <= EG) { cands = []; for (let i = 0; i < N; i++) if (grid[i] === U) cands.push(i); }
+    else cands = cF(grid, bp, 160, 40);
+    const r = pC(grid, cands, unk, dS);
+    if (r.s === 'v') { if (vF(grid)) { SG = grid.slice(); return 'v'; } return 'x'; }
+    if (r.s === 'x') {
+     const h = hC(r.conflictSet || new Set());
+     if (h !== 'o') return h;
+     gd = null;
+     return rf();
+    }
+    lI = r.impact;
+    unk -= r.unkDelta;
+    nBst();
+    if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return 'v'; } return 'x'; }
+    if (r.unkDelta === 0) break;
+    if (ov()) return 'r';
+   }
+   const LO = bp.lo;
+   let mA = -1;
+   for (let i = 0; i < N; i++) if (grid[i] === U) { const a = Math.abs(LO[i]); if (a > mA) mA = a; }
+   if (mA >= CT || cfg.phaseGrid) {
+    gd = [];
+    for (let i = 0; i < N; i++) if (grid[i] === U && (Math.abs(LO[i]) >= CT || (cfg.phaseGrid && cfg.phaseGrid[i] !== U))) gd.push(i);
+    if (rnd) gd.sort((a, b) => (Math.abs(LO[b]) + rnd() * 1.5) - (Math.abs(LO[a]) + rnd() * 1.5));
+    else gd.sort((a, b) => Math.abs(LO[b]) - Math.abs(LO[a]));
+    if (unk > EG) gd = gd.slice(0, 32);
+    pf = gd.map(c => cfg.phaseGrid && cfg.phaseGrid[c] !== U ? cfg.phaseGrid[c] : (LO[c] >= 0 ? F : E));
+   } else {
+    let cell = -1, bs = -1;
+    if (lI) for (const [c, [a, b]] of lI) {
+     if (grid[c] !== U) continue;
+     const ia = a < 0 ? 10000 : a, ib = b < 0 ? 10000 : b;
+     const sc = (ia + 1) * (ib + 1) + Math.min(ia, ib) * 8 + act[c] * 4 - Math.abs(LO[c]);
+     if (sc > bs) { bs = sc; cell = c; }
+    }
+    if (cell < 0) { let ba = 1e18; for (let i = 0; i < N; i++) if (grid[i] === U && Math.abs(LO[i]) < ba) { ba = Math.abs(LO[i]); cell = i; } }
+    gd = [cell];
+    pf = [cfg.phaseGrid && cfg.phaseGrid[cell] !== U ? cfg.phaseGrid[cell] : (LO[cell] >= 0 ? F : E)];
+   }
+   gp = 0; gU = unk;
+   return 'o';
+  }
+  let h = rf();
+  if (h !== 'o') return h;
+  while (true) {
+   if (SG) return 'v';
+   if (wk() > lL) return 'r';
+   if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return 'v'; } return 'x'; }
+   if (!gd || gp >= gd.length || (gU - unk > 220)) {
+    h = rf();
+    if (h !== 'o') return h;
+    continue;
+   }
+   while (gp < gd.length && grid[gd[gp]] !== U) gp++;
+   if (gp >= gd.length) { h = rf(); if (h !== 'o') return h; continue; }
+   const cell = gd[gp];
+   let pref = pf[gp];
+   if (rnd && rnd() < 0.03) pref = pref === F ? E : F;
+   const frame = { cell, value: pref, before: grid.slice(), bpBefore: cB(bp), unkBefore: unk, flipped: false, conflictSet: null, guide: gd, prefs: pf, gpos: gp, guideUnk: gU };
+   fr.push(frame);
+   dS.add(cell);
+   nd++;
+   grid[cell] = pref; unk--;
+   rOf[cell] = null;
+   const r = pR(grid, [(cell / W) | 0], [cell % W]);
+   unk -= r.changed;
+   if (r.s !== 'x' && unk === 0) { if (vF(grid)) { SG = grid.slice(); return 'v'; } }
+   if (r.s === 'x') {
+    h = hC(ex(r.cc || [], dS, null, -1));
+    if (h !== 'o') return h;
+    continue;
+   }
+   nBst();
+   gp++;
+  }
+ }
+ function aU(grid) { const a = []; for (let i = 0; i < N; i++) if (grid[i] === U) a.push(i); return a; }
+ let eN = 0;
+ function eC(sG, sU, nB2) {
+  function dE(grid, unk) {
+   if (SG) return true;
+   if (ov()) return false;
+   eN++; nd++;
+   if (eN > nB2) return false;
+   if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+   let imp = null;
+   for (let it = 0; it < 6; it++) {
+    const r = pS(grid, aU(grid), unk);
+    if (r.s === 'v') { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+    if (r.s === 'x') return false;
+    imp = r.impact;
+    unk -= r.unkDelta;
+    if (unk === 0) { if (vF(grid)) { SG = grid.slice(); return true; } return false; }
+    if (r.unkDelta === 0) break;
+   }
+   if (unk < BU) { BU = unk; BG = grid.slice(); }
+   let cell = -1, bs = -1, pref = F;
+   if (imp) for (const [c, [a, b]] of imp) {
+    if (grid[c] !== U) continue;
+    const ia = a < 0 ? 10000 : a, ib = b < 0 ? 10000 : b;
+    const sc = (ia + 1) * (ib + 1) + Math.min(ia, ib) * 8;
+    if (sc > bs) { bs = sc; cell = c; pref = ia >= ib ? F : E; }
+   }
+   if (cell < 0) { for (let i = 0; i < N; i++) if (grid[i] === U) { cell = i; break; } }
+   if (cell < 0) return false;
+   const y = (cell / W) | 0, x = cell % W;
+   for (const v of [pref, pref === F ? E : F]) {
+    const ch = grid.slice();
+    ch[cell] = v;
+    const r = prp(ch, [y], [x], null);
+    if (r.s === 'x') continue;
+    if (dE(ch, unk - 1 - r.changed)) return true;
+    if (ov()) return false;
+   }
+   return false;
+  }
+  eN = 0;
+  return dE(sG.slice(), sU);
+ }
+ function tE(frac) {
+  if (SG || BU > 250 || wk() >= wb) return;
+  cwl = Math.min(wb, wk() + Math.max(150000, Math.floor((wb - wk()) * frac)));
+  eC(BG, BU, 40000);
+  cwl = wb;
+ }
+ const root = new Int8Array(N);
+ const r0 = pR(root, null, null);
+ let rU = N - r0.changed;
+ if (r0.s === 'x') return { grid: root, solved: false, w: wk() };
+ for (let i = 0; i < N; i++) if (root[i] !== U) rSet[i] = 1;
+ if (rU === 0) return { grid: root, solved: vF(root), w: wk() };
+ BG = root.slice(); BU = rU;
+ cwl = wb;
+ const dA = [0.75, 0.9, 1.0, 0.9, 0.85], nA = [400, 1200, 6000, 20000, 40000], cA = [0.55, 0.65, 0.73, 0.80, 0.86];
+ for (let si = 0; si < dA.length; si++) {
+  if (wk() >= wb || SG) break;
+  DA = dA[si];
+  cwl = Math.min(wb, Math.max(wk() + 30000, Math.floor(wb * cA[si])));
+  const rnd = si === 0 ? null : mR((hS ^ Math.imul(si + 1, 2654435761)) >>> 0);
+  df(root.slice(), nB(), rU, 0, nd + nA[si], rnd);
+  cwl = wb;
+  tE(0.3);
+ }
+ if (!SG && BU > 1500 && wk() < wb) {
+  DA = 0.9;
+  cwl = Math.min(wb, wk() + Math.max(120000, Math.floor((wb - wk()) * 0.35)));
+  df(root.slice(), nB(), rU, 0, nd + 80000, mR((hS ^ 0x2b7e) >>> 0));
+  cwl = wb;
+  tE(0.3);
+ }
+ if (!SG && BU <= 1500 && wk() < wb) {
+  const lL = Math.min(wb, wk() + Math.max(150000, Math.floor((wb - wk()) * 0.5)));
+  sC(root, rU, { damp: 0.9, bjLimit: 8000, rand: mR((hS ^ 0x51ab) >>> 0), noise: 0.3, seed: (hS ^ 0x77c3) >>> 0, localLimit: lL, phaseGrid: BG.slice() });
+  tE(0.35);
+ }
+ if (!SG && wk() < wb) {
+  const dB = [0.9, 1.0, 0.6, 0.85, 0.7, 1.0], bjL = [300, 900, 2500, 7000, 20000, 60000], fr2 = [0.25, 0.33, 0.5, 0.6, 0.75, 1.0];
+  for (let si = 0; si < dB.length; si++) {
+   if (wk() > wb || SG) break;
+   const lL = Math.min(wb, wk() + Math.max(170000, Math.floor((wb - wk()) * fr2[si])));
+   const h = sC(root, rU, { damp: dB[si], bjLimit: bjL[si], rand: mR((hS ^ Math.imul(si + 11, 2654435761)) >>> 0), noise: 0.6, seed: (hS ^ Math.imul(si + 13, 40503)) >>> 0, localLimit: lL });
+   if (h === 'x') break;
+   tE(0.35);
+  }
+ }
+ if (!SG && BU <= 400 && wk() < wb) {
+  cwl = wb;
+  eC(BG, BU, 200000);
+ }
+ if (SG) return { grid: SG, solved: true, w: wk() };
+ return { grid: BG, solved: false, w: wk() };
+}
+function rP(text) {
+ const L = text.trim().split('\n');
+ const [W, H] = L[0].trim().split(/\s+/).map(Number);
+ const cl = l => { const t = l.trim(); return t === '0' || t === '' ? [] : t.split(/\s+/).map(Number); };
+ return { W, H, rows: L.slice(1, 1 + H).map(cl), cols: L.slice(1 + H, 1 + H + W).map(cl) };
+}
+function gT(g, W, H) {
+ const ls = [];
+ for (let y = 0; y < H; y++) { let s = ''; for (let x = 0; x < W; x++) s += g[y * W + x] === F ? '#' : '.'; ls.push(s); }
+ return ls.join('\n') + '\n';
 }
 function main() {
-  const I = process.env.MAKEFUN_INPUT_DIR || '/input';
-  const O = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-  let ids = [];
-  try { ids = readdirSync(I).sort(); } catch (e) { return; }
-  const jobs = [];
-  for (const id of ids) {
-    let puzzle = null;
-    try { puzzle = readPuzzle(readFileSync(I + '/' + id + '/puzzle.txt', 'utf8')); } catch (e) {}
-    jobs.push({ id, puzzle, area: puzzle ? puzzle.W * puzzle.H : 0, solved: false, grid: null });
-  }
-  jobs.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
-  let budgetLeft = 4700000;
-  const unkOf = g => g.reduce((a, v) => a + (v === 0 ? 1 : 0), 0);
-  function attempt(job, cap) {
-    let result = null;
-    try {
-      const solver = makeSolver(job.puzzle.W, job.puzzle.H, job.puzzle.rows, job.puzzle.cols);
-      result = solver.search(cap);
-      budgetLeft -= solver.work();
-    } catch (e) { result = null; }
-    if (result) {
-      if (result.solved) { job.solved = true; job.grid = result.grid; }
-      else if (!job.grid || unkOf(result.grid) < unkOf(job.grid)) job.grid = result.grid;
-    }
-  }
-  const valid = jobs.filter(j => j.puzzle && j.puzzle.W > 0 && j.puzzle.H > 0);
-  for (const job of valid) {
-    if (budgetLeft <= 0) break;
-    attempt(job, Math.min(120000, budgetLeft));
-  }
-  const midCaps = [1300000, 1050000, 1500000], bigCaps = [800000, 650000, 950000];
-  for (let round = 0; round < 3; round++) {
-    const open = valid.filter(j => !j.solved);
-    if (!open.length || budgetLeft < 300000) break;
-    for (const job of open) {
-      if (budgetLeft < 300000) break;
-      const caps = job.area < 2500 ? midCaps : bigCaps;
-      attempt(job, Math.min(caps[Math.min(round, 2)], budgetLeft));
-    }
-  }
-  for (const job of jobs) {
-    let out;
-    if (!job.puzzle || !(job.puzzle.W > 0) || !(job.puzzle.H > 0)) out = '.\n';
-    else out = gridText(job.puzzle.W, job.puzzle.H, job.grid || new Int8Array(job.puzzle.W * job.puzzle.H));
-    try {
-      mkdirSync(O + '/' + job.id, { recursive: true });
-      writeFileSync(O + '/' + job.id + '/solution.txt', out);
-    } catch (e) {}
-  }
+ const I = process.env.MAKEFUN_INPUT_DIR || '/input';
+ const O = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+ let ids;
+ try { ids = readdirSync(I).sort(); } catch (e) { return; }
+ const jobs = [];
+ for (const id of ids) {
+  let p = null;
+  try { p = rP(readFileSync(I + '/' + id + '/puzzle.txt', 'utf8')); } catch (e) { }
+  if (p && p.W > 0 && p.H > 0) jobs.push({ id, W: p.W, H: p.H, rows: p.rows, cols: p.cols, area: p.W * p.H, solved: false, grid: new Int8Array(p.W * p.H) });
+  else jobs.push({ id, W: 0, H: 0, rows: [], cols: [], area: 0, solved: false, grid: null });
+ }
+ jobs.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
+ let pool = 1600000;
+ const wJ = job => {
+  try {
+   mkdirSync(O + '/' + job.id, { recursive: true });
+   writeFileSync(O + '/' + job.id + '/solution.txt', gT(job.grid, job.W, job.H));
+  } catch (e) { }
+ };
+ for (const job of jobs) {
+  if (!job.W) continue;
+  const budget = Math.max(0, Math.min(380000, pool));
+  try {
+   const r = SP(job.W, job.H, job.rows, job.cols, budget);
+   pool -= r.w;
+   job.solved = r.solved;
+   job.grid = r.grid;
+  } catch (e) { }
+  wJ(job);
+ }
+ const uns = jobs.filter(j => j.W && !j.solved);
+ for (let i = 0; i < uns.length; i++) {
+  const job = uns[i];
+  const budget = Math.max(0, Math.min(600000, Math.floor(pool / (uns.length - i))));
+  if (budget <= 0) break;
+  try {
+   const r = SP(job.W, job.H, job.rows, job.cols, budget);
+   pool -= r.w;
+   if (r.solved) { job.solved = true; job.grid = r.grid; wJ(job); }
+  } catch (e) { }
+ }
 }
 main();

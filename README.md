@@ -13,39 +13,47 @@ writes `/output/<id>/solution.txt` (`#` filled, `.` empty).
 ## Algorithm
 
 1. **Exact line solving.** Each row/column is solved exactly by a
-   forward/backward DP over (block, position), in boolean and
-   counting forms: cells every valid placement agrees on are set,
-   per-cell placement counts are kept. Lines iterate to a fixpoint.
-   Line results are cached by line state.
-2. **Simulated annealing guide.** Block coordinate descent over
-   line placements: a repair resets one line to the placement
-   minimizing total min-flips cost (perpendicular costs from
-   min-plus forward/backward DPs), with noise whose temperature
-   decays over the work budget and reheats from the best grid.
-3. **CBJ search.** Conflict-directed backjumping over cell
-   decisions ordered by ICM flip-cost confidences (plus conflict
-   activity), values from the annealed guide. Propagation records
-   reasons; contradictions jump to the deepest responsible
-   decision. Probing rounds test both values of candidate cells
-   and fix sound deductions. Restarts with growing limits bound
-   thrashing. Two seeded rounds (anneal + CBJ) run per puzzle.
+   windowed forward/backward DP over (block, position): cells
+   every valid placement agrees on are set, lines iterate to a
+   fixpoint (arc consistency).
+2. **Belief propagation.** Loopy BP over the line constraints: a
+   weighted counting DP per line turns perpendicular messages
+   into per-cell posterior marginals, and row/column messages
+   alternate with damping. On these planted random instances the
+   BP marginals nearly recover the planted grid — the step that
+   cracks the 60–70 tier, where arc consistency alone fixes
+   almost nothing and local search plateaus far from any solution.
+3. **Probing.** Candidate cells (most uncertain + most confident
+   by BP log-odds) are tried both ways; contradictions fix the
+   opposite value and common consequences of both trials are
+   applied as sound deductions. Trial impacts guide branching
+   when BP is not confident.
+4. **Search.** DFS that batch-decimates confident cells along the
+   BP guide (refreshing BP + probing every batch), with
+   node-limit restarts rotating BP damping; a phase-saving
+   conflict-directed backjumping search seeded from the best
+   grid found; and a MAC endgame (full probing + impact
+   branching) that completes near-finished grids.
 
-All budgets are deterministic work counts (DP/analyze operations),
-never wall clock, and all randomness comes from a PRNG seeded by
-the puzzle content, so two executions produce byte-identical
-output. Every instance always gets a `solution.txt`; on budget
-exhaustion the most-settled grid found is written.
+All budgets are deterministic work counts
+(lineCalls + 3*margCalls + probeTrials), never wall clock, and
+all randomness comes from a PRNG seeded by the puzzle content,
+so two executions produce byte-identical output. Puzzles are
+solved smallest-first under a shared work pool; unsolved ones
+get a second pass with the remaining pool. Every instance
+always gets a `solution.txt`; on budget exhaustion the
+most-settled grid found is written.
 
-## Results (practice set)
+## Results
 
-- Score: **5000 / 10000** (i001–i004, i006 solved; the 40–50 and
-  60–70 tiers' hardest instances remain unsolved within budget).
-  Baseline `line-guess 1.0.0` scores 2000 on the same set.
-- Runtime: ~19 s per execution for the full 10-instance practice
-  set under `grade-local` (31% of the 60 s wall budget).
-- Determinism: two consecutive runs byte-identical.
-- `main.ts` size: see repository (hand-golfed; `main.readable.ts`
-  is the development reference version).
+- Practice set: **10/10 solved** (score 1,000,000), ~15 s per
+  execution locally (25% of the 60 s wall budget).
+- Two additional self-drawn sets from the kit generator:
+  9/10 (~24 s) and 10/10 (~14 s); the one unsolved instance is
+  a 70x69 whose BP fixed point misleads every restart.
+- Determinism: two consecutive runs byte-identical on all sets.
+- `main.ts` size: see repository (hand-compacted;
+  `main.readable.ts` is the readable reference version).
 
 ## Files
 
